@@ -1,13 +1,7 @@
 #!/usr/bin/env node
 // Compute a per-channel StandardScaler (mean + std) over the n-shot training
-// pool. Used to pre-normalize every window before sending to /query, with
-// `normalize_input: false` so Omega sees consistent amplitudes across windows.
-//
-// Without this, /query is called with `normalize_input: true` which normalizes
-// per-window. That loses cross-window amplitude signal — e.g. LIT401=574 and
-// LIT401=950 look identical after per-window normalization. The recommended
-// pattern (see archetypeai-agent-skills newton-machine-state) is to fit a
-// global scaler once on the focus pool and apply it everywhere.
+// pool. Every library and live window is scaled with it before Omega 1.5 embeds
+// it, so they share one reference frame.
 //
 // Usage: node scripts/build-scaler.js [--source=both|normal|attack]
 // Output: data/scaler.json
