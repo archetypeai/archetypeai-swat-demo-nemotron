@@ -4,10 +4,10 @@
 
 SWaT water-treatment demo pairing **Archetype AI Newton Omega** with **NVIDIA Nemotron**:
 
-- **Sensing — Newton Omega** (Archetype Direct Query API, `OmegaEncoder::omega_embeddings_1_4`): per-channel embeddings + local KNN classify each of the six stages as normal / attack in real time.
-- **Reasoning — NVIDIA Nemotron** (NVIDIA hosted API, `integrate.api.nvidia.com`, default `nvidia/nemotron-3-ultra-550b-a55b`): when stages flag, Nemotron gets the stage states plus live sensor values vs. baseline and returns topology-checked upstream / local / downstream operator suggestions.
+- **Sensing — Newton Omega** (Archetype Inference API, Newton Omega 1.5, `omega-embedding`): per-channel embeddings + local KNN classify each of the six stages as normal / attack in real time.
+- **Reasoning — NVIDIA Nemotron** (NVIDIA hosted API, `integrate.api.nvidia.com`, default `nvidia/nemotron-3.5-super-vl-120b-a12b`): when stages flag, Nemotron gets the stage states plus live sensor values vs. baseline and returns topology-checked upstream / local / downstream operator suggestions.
 
-Forked from [`archetypeai-swat-demo-direct-query`](https://github.com/archetypeai/archetypeai-swat-demo-direct-query). Classification is unchanged; what changed is the reasoning step:
+Forked from [`archetypeai-swat-demo-direct-query`](https://github.com/archetypeai/archetypeai-swat-demo-direct-query). The Omega calls moved to the Inference API (Omega 1.5 instead of 1.4), and the reasoning step changed:
 
 - `/api/suggestions` calls Nemotron (`src/lib/server/nemotron.js`) by default. Newton C 2.6 (the parent's model) is called **in parallel** with Nemotron for every anomaly set, and a **Nemotron / Newton C** toggle in the Suggested actions panel switches between the two results — same prompt, parser and validation for both.
 - Every model call is server-side. The parent's browser-direct suggestions path (which sent the Archetype API key to the browser via `/api/baselines`) is removed.
@@ -38,7 +38,7 @@ cp .env.example .env
 # NVIDIA_API_KEY: create one at https://build.nvidia.com/settings/api-keys (free
 # NVIDIA Developer Program). An NGC key used for pulling containers also starts with
 # nvapi- but gets 403 on the hosted models.
-# Optional: NEMOTRON_MODEL (default nvidia/nemotron-3-ultra-550b-a55b), NVIDIA_API_ENDPOINT.
+# Optional: NEMOTRON_MODEL (default nvidia/nemotron-3.5-super-vl-120b-a12b), NVIDIA_API_ENDPOINT.
 
 npm install
 
@@ -48,17 +48,23 @@ node scripts/build-scaler.js
 
 # One-time: build the n-shot embedding library used by KNN.
 node scripts/build-knn-library.js --step=20
-# Embeds one /query per channel (the Omega skill's convention): ~7,500 calls
-# (1,128 windows × their channels), ~25-35 min. Retries transient failures.
-# Output: data/knn-library.json (~115 MB, gitignored — rebuild locally).
+# 1,128 session queries (all of a stage's channels in each), about 1.5-6 min.
+# A library built with Omega 1.4 doesn't work with 1.5: rebuild it.
+# Output: data/knn-library.json (~109 MB, gitignored — rebuild locally).
 
 # Optional: background scatter of held-out playback windows for the viz panel.
 node scripts/build-inference-sample.js --offset=1384098 --rows=6000
 # writes data/inference-sample.json (gitignored). Offset 1384098 = row 0 of the
 # held-out playback window, so the dots line up with what you actually replay.
 
+# Optional: score the classifier on the held-out playback stream.
+node scripts/eval-playback.js
+
+npm test       # offline tests of the Archetype client
 npm run dev
 ```
+
+**Free trial:** the free trial also serves Newton Omega 1.5, so classification and Nemotron suggestions work there with `ATAI_API_ENDPOINT=https://try.archetypeai.app/api`. The Newton C 2.6 side of the toggle needs a production account.
 
 Open the dev URL, press **Start analysis** (instant — no session warmup), then **Play** to replay the SWaT timeline at 10× real time and watch classifications stream in.
 
@@ -74,27 +80,27 @@ The **How it works** button in the menubar opens the same three flows as one dia
 
 1. Read `swat_normal.csv` + `swat_attack.csv` (4,000 rows total per channel).
 2. Compute per-channel mean and standard deviation across the combined pool.
-3. Save to `data/scaler.json`. Used by every subsequent call to `/query` so all windows share a common reference frame.
+3. Save to `data/scaler.json`. Used by every Omega query so all windows share a common reference frame.
 
 **Build phase (offline, one-time, `node scripts/build-knn-library.js --step=20`):**
 
 1. Read `swat_normal.csv` (2,000 rows) and `swat_attack.csv` (2,000 rows).
 2. Slide 128-row windows across each file with `step=20` (overlapping → 94 windows per class per stage, 188 per stage total).
-3. For each window: apply the global scaler `(x − mean) / std` per channel, then embed it **one `/query` per channel** (`model: OmegaEncoder, normalize_input: false`, fanned out in parallel) → concatenate the per-channel 768-d vectors into one `[num_channels × 768]` vector → tag it `NORMAL` or `ATTACK` based on which file it came from.
-4. Save all of these as `data/knn-library.json` (gitignored — exceeds GitHub's 100 MB cap; rebuilds in ~20 min).
+3. For each window: apply the global scaler `(x − mean) / std` per channel, then embed **all of the stage's channels in one query** to an Omega session whose `window_size` is 128 → one row of `channels × 768` values → tag it `NORMAL` or `ATTACK` based on which file it came from.
+4. Save all of these as `data/knn-library.json` (gitignored — exceeds GitHub's 100 MB cap; rebuilds in minutes).
 
 **Runtime (per playback window, `/api/classify`):**
 
 1. Take the 128 rows under the playhead.
-2. Apply the same global scaler, then embed one `/query` per channel (`model: OmegaEncoder, normalize_input: false`) and concatenate → the joint embedding for the live window.
+2. Apply the same global scaler, then embed each stage's channels in one query to the server's Omega session → the joint embedding for the live window.
 3. Compute Euclidean distance from this embedding to every embedding in the library.
 4. Pick the 3 closest. Majority vote of their labels → predicted class.
 
 KNN doesn't "train" in the way a neural net does — the library *is* the model. The build phase just embeds the n-shot examples once and stores them with their labels; every runtime prediction is a distance lookup against that stored set.
 
-> **Normalization matters more than you'd expect.** Calling `/query` with `normalize_input: true` makes Omega z-score each window in isolation, which erases cross-window amplitude signal — two windows where `LIT401` reads 574 vs 950 look identical to the encoder afterwards. Pre-normalizing with a global per-channel scaler and passing `normalize_input: false` preserves the relative magnitudes. This single change took library LOO accuracy from 47–89% per stage to **57–100%**: P2/P4/P5 hit 100%, P1/P3 hit 93%, P6 (only 2 sensors, mostly idle) is the lone laggard at 57%. This is the downstream pattern the official [`atai-newton-omega-model`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model) skill prescribes: fit one per-channel scaler on the training pool and call `/query` with `normalize_input=false`.
+> **Normalization matters.** Every window is scaled with one global per-channel scaler, so the library and live windows share one reference frame. Library leave-one-out accuracy with Omega 1.5 is 100% for P1–P5 and 50% for P6 (only 2 sensors, mostly idle). This is the pattern the [`atai-newton-omega-inference-api`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-inference-api) skill prescribes.
 
-> **Step size also matters.** The very first build used `step=128` (non-overlapping → 15 windows per class) and gave LOO of 30–63%. Bumping to `step=20` (94 windows per class) lifted that to 47–89%. Together with global normalization, we now sit at 57–100%.
+> **Step size also matters.** `step=20` gives 94 overlapping windows per class; non-overlapping windows (`step=128`) give only 15.
 
 ### Phase 1 — Build the n-shot KNN library (offline)
 
@@ -105,20 +111,19 @@ scripts/build-knn-library.js
    ├── read data/swat_attack.csv (2,000 rows from attack periods)
    ├── for each stage (P1..P6):
    │     for each window (128 rows, step=20):
-   │         for each channel:  POST /api/lens/query { model: OmegaEncoder, events: [data.numeric_array (ONE channel)] }   (parallel)
-   │         ← flat 768-d vector per channel
-   │         concat in channel order → [num_channels × 768] vector, label NORMAL or ATTACK
+   │         POST /api/inference/sessions/{id}/query { model: omega-embedding, events: [data.numeric_array (ALL channels)] }
+   │         ← one [num_channels × 768] row, label NORMAL or ATTACK
    │
    └── write data/knn-library.json
        { stages: { P1: { columns, embeddings: [{ label, vec }, ...] }, ... } }
 ```
 
-Per-stage library: 94 NORMAL + 94 ATTACK embeddings (step=20). Replaces the lens-internal KNN bank.
+Per-stage library: 94 NORMAL + 94 ATTACK embeddings (step=20).
 
 ### Phase 2 — Classify (every 128 rows during playback)
 
 ```
-Browser tick loop                  SvelteKit /api/classify        Newton /query
+Browser tick loop                  SvelteKit /api/classify        Omega session
    │                                       │                            │
    │  every STEP_SIZE rows (128):          │                            │
    │  POST /api/classify { rows: [...] }   │                            │
@@ -144,7 +149,7 @@ Browser tick loop                  SvelteKit /api/classify        Newton /query
    │  embedding panel                       │                            │
 ```
 
-No session lifecycle. Each tick is a single round-trip to `/api/classify` that fans out to six parallel `/query` calls inside the server. End-to-end latency ~1.5–2 s for all six stages.
+Each tick is a single round-trip to `/api/classify`, which sends six parallel queries (one per stage) to the server's Omega session.
 
 ### Phase 3 — Reason (Suggested Actions via NVIDIA Nemotron)
 
@@ -163,49 +168,61 @@ Browser                    SvelteKit /api/suggestions               NVIDIA integ
    │◀──── { suggestions, source } │    the anomalous stage's valves/pumps    │
 ```
 
-- **Request:** `model: nvidia/nemotron-3-ultra-550b-a55b`, `temperature: 0.2`, and `chat_template_kwargs: { enable_thinking: false }` to turn off Nemotron 3's reasoning trace (`/no_think` in the prompt is ignored by Nemotron 3). About 1.5 s for a new anomaly set.
-- **Both models, in parallel:** when the anomaly set changes, the page sends two requests at once — `model: "nemotron"` and `model: "newton"` (`Newton::c2_6_8b_fp8_260424d7a55d5e` on `/query`, same system prompt in `instruction_prompt`). Each result is kept separately; the panel's **Nemotron / Newton C** toggle only switches which one is shown (Nemotron by default), so switching is instant and never refetches.
-- **Timing (API only, not shown in the UI):** the server measures each model call alone (just before the call to the reply, excluding parsing and the browser hop) and returns it as `latency_ms`; a cached answer keeps the latency of the call that produced it. Measured on the P2 + P3 replay: Nemotron ~2.3–2.6 s, Newton C 2.6 ~3.5–7 s, both 6/6 valid cards.
+- **Request:** `model: nvidia/nemotron-3.5-super-vl-120b-a12b`, `temperature: 0.2`, and `chat_template_kwargs: { enable_thinking: false }` to turn off Nemotron 3's reasoning trace (`/no_think` in the prompt is ignored by Nemotron 3).
+- **Both models, in parallel:** when the anomaly set changes, the page sends two requests at once — `model: "nemotron"` and `model: "newton"` (`newton-c-2.6` on `POST /api/inference/query`, same system prompt in `instruction_prompt`). Each result is kept separately; the panel's **Nemotron / Newton C** toggle only switches which one is shown (Nemotron by default), so switching is instant and never refetches.
+- **Timing (API only, not shown in the UI):** the server measures each model call alone (just before the call to the reply, excluding parsing and the browser hop) and returns it as `latency_ms`; a cached answer keeps the latency of the call that produced it. Measured on production (2026-12-29) with P1 and P3 flagged: Nemotron 3.7 s, Newton C 2.6 2.6 s.
 - **Cache:** results are cached in memory per model + anomaly signature (e.g. `nemotron:P2,P3`), so a repeat — or switching back to a model already asked — returns instantly with `source: nemotron-cached` / `newton-cached`.
 - **Validation:** each card's (origin, direction) must map to the expected target stage, and an upstream/downstream card may cite the anomalous stage's readings as evidence but not tell the operator to act on its valves (`MV…`) or pumps (`P…`) — those belong on the local card.
 
-### Inside the Omega Direct Query call
+### The Omega session
 
-Per the Omega skill's recommended convention, each window is embedded **one request per channel**, fanned out in parallel — `contents` carries a single channel. (The API also accepts all channels in one request, but the per-channel and all-in-one conventions yield slightly different vectors, so the KNN library is built the same per-channel way to keep them consistent.) The Direct Query body shape (per stage, per window, per channel):
+The server opens one session on `omega-embedding` the first time it classifies a window, and reuses it for every stage:
 
 ```json
+POST /api/inference/sessions
+{ "model": "omega-embedding", "values": { "window_size": 128, "step_size": 128 } }
+```
+
+Each query carries one stage's window, channel first:
+
+```json
+POST /api/inference/sessions/{id}/query
 {
+  "model": "omega-embedding",
   "query": "",
-  "model": "OmegaEncoder::omega_embeddings_1_4",
-  "normalize_input": false,
   "events": [
-    {
-      "type": "data.numeric_array",
-      "event_data": { "contents": [[/* ONE channel: window_size values */]] }
-    }
+    { "type": "data.numeric_array", "event_data": { "contents": [[/* channel 1: 128 values */], [/* channel 2 */], "..."] } }
   ]
 }
 ```
 
-The app uses three models:
-
-- **`OmegaEncoder::omega_embeddings_1_4`** on Archetype's `/query` endpoint for per-window classification embeddings. Picked over `omega_embeddings_01` after a side-by-side leave-one-out comparison: P1 93→98%, P3 93→97%, no regressions on the other stages.
-- **NVIDIA Nemotron** (`NEMOTRON_MODEL`, default `nvidia/nemotron-3-ultra-550b-a55b`) via `https://integrate.api.nvidia.com/v1` — for operator-suggestion JSON (default).
-- **`Newton::c2_6_8b_fp8_260424d7a55d5e`** (Newton C 2.6) on Archetype's `/query`, called with `instruction_prompt` only — the alternative behind the panel toggle.
-
-`scripts/compare_omega_models.py` re-runs the Omega encoder comparison on your own setup. (`scripts/compare-newton-models.js` is inherited from the parent repo and compares Newton C checkpoints on the suggestions prompt; it doesn't cover Nemotron.)
-
-Response — a single-channel request returns its 768-d vector **flat**:
+and the answer is one row per window:
 
 ```json
 {
-  "response": {
-    "response": [/* 768 values for this one channel */]
-  }
+	"response": {
+		"success": true,
+		"response": [
+			[
+				/* channels × 768 values */
+			]
+		]
+	}
 }
 ```
 
-The per-channel vectors are concatenated in channel order into one `[num_channels × 768]` vector per window before running KNN. The same vector is used for PCA-2 and `umap.transform()` to produce the embedding-panel coords.
+Things the client handles (`OmegaSession` in `src/lib/inference-client.js`):
+
+- **Exactly one window per query.** Input shorter than `window_size` comes back as `success: false` with no message, so the client checks each channel's length before sending.
+- **Sessions end.** A session ends when it expires or the model is redeployed, and then answers `409 session_not_running`; the client opens a new one and resends.
+- **Session limit.** An organization can hold 16 open sessions on the model. The server cancels its session when it stops (`npm run dev` and Ctrl-C included), and the build scripts cancel theirs when they finish or fail.
+- **Normalization.** Omega 1.5 standardizes each window itself and passes the window's original scale to the encoder; the shared scaler above still puts the library and live windows in one reference frame.
+
+The app uses three models:
+
+- **`omega-embedding`** (Newton Omega 1.5) through an Inference API session, for per-window classification embeddings.
+- **NVIDIA Nemotron** (`NEMOTRON_MODEL`, default `nvidia/nemotron-3.5-super-vl-120b-a12b`) via `https://integrate.api.nvidia.com/v1` — for operator-suggestion JSON (default).
+- **`newton-c-2.6`** (Newton C 2.6) on `POST /api/inference/query`, with the system prompt in `instruction_prompt` — the alternative behind the panel toggle.
 
 ## Embedding panel
 
@@ -226,20 +243,6 @@ Each scatter also shows a **LOO** badge: leave-one-out KNN accuracy in the full 
 - Both projections are fit once at server boot and cached in memory; no offline script needed.
 
 Why not t-SNE: t-SNE has no `transform()` for new points by construction — adding the live cursor would force a refit on every tick, producing a totally different layout each time.
-
-## What's different vs the Lens version
-
-| Concern | Lens version (`newton-swat-demo`) | Direct Query version (this branch) |
-|---|---|---|
-| Setup phase | Upload n-shot files + 6 lens registrations + 6 session creates → 30–60 s warmup | None. Start analysis is instant; KNN library is built offline once. |
-| Classification | Push window into session → Newton SSE event → parse `inference.result` | Synchronous `POST /api/classify` → server fans out 6 `/query` calls + local KNN |
-| Failure modes | Sessions can stall mid-stream (`P4-stuck` scenario); SSE proxy/auth fragility; stale lenses from crashed tabs | Stateless. Each tick is independent. No cleanup needed. |
-| Embeddings | Hidden inside the lens | Returned by `/query` — exposed for visualization |
-| Code surface | `cleanStaleLenses`, `ensureNShotUploaded`, `waitForSession`, `streamWindowToStage`, SSE proxy route, session cleanup on `pagehide`, localStorage stale-ID cleanup | None of that. Server is ~200 lines for embed + KNN + projection. |
-| Per-window latency | ~1–2 s once warmed (SSE end-to-end) | ~1.5–2 s (6 parallel `/query` calls + KNN + projection) |
-| Cost per window | 6× Lens inference | 6× Direct Query `/query` |
-
-The two versions are basically equivalent at steady state; Direct Query trades the lens's batching + buffered streaming for stateless simplicity and exposed embeddings.
 
 ## Data
 
@@ -276,21 +279,20 @@ Training (the n-shot KNN library) and playback (what the demo streams) come from
 
 `scripts/generate_labels.py` carves these ranges (constants `PLAYBACK_NORMAL_LEAD`, `PLAYBACK_ATTACK_ROWS`, `NSHOT_ATTACK_GAP`) and **asserts** `playback ∩ n-shot = 0 rows` before writing — so the split can't silently regress. This is why playback reads its own file rather than seeking into the full timeline.
 
-### What the held-out numbers show (read this before trusting the detection)
+### What the held-out numbers show
 
-Once train and playback are genuinely disjoint, the demo's behavior is more honest — and more modest — than it first appears. Classifying held-out playback windows across all six stages:
+Once train and playback are genuinely disjoint, the demo's behaviour is more honest — and more modest — than it first appears. `node scripts/eval-playback.js` scores every non-overlapping 128-row window of the held-out playback stream the same way `/api/classify` does; a window counts as flagged when any stage says ATTACK. On production (Omega 1.5, 2026-12-29):
 
-- **Normal windows → no false positives.** Every normal window classifies NORMAL.
-- **Attacks are detected once they manifest, not the instant the label flips.** Early-attack windows (right after the transition) classify NORMAL; detection lights up (P1–P5 flagging) further into the attack period, on windows that resemble the disjoint attack examples in the library.
+|                                               | Result                                                  |
+| --------------------------------------------- | ------------------------------------------------------- |
+| Normal windows flagged (false alarms)         | **0 of 23**                                             |
+| Attack windows flagged                        | **149 of 234** (64%)                                    |
+| First flag after the normal→attack transition | **1,480 rows** (about 25 minutes of plant time at 1 Hz) |
+| Attack windows flagged per stage              | P1 126 · P2 145 · P3 123 · P4 115 · P5 111 · P6 0       |
 
-A window-size sweep confirms this isn't a tuning artifact — early-attack recall is flat across 128 / 256 / 512 (≈1/6 either way), so re-windowing doesn't recover it:
-
-```
-window   normal (FP)   early-attack recall
-   128       0/3              1/6
-   256       0/3              1/6
-   512       0/3              1/6
-```
+- **No false alarms on normal windows.**
+- **Attacks are detected once they manifest, not the instant the label flips.** The first windows after the transition classify NORMAL; detection lights up further into the attack period, on windows that resemble the disjoint attack examples in the library. The attack label covers the whole attack period, including stretches where no attack is active, so 64% is a floor on per-window recall rather than a miss rate.
+- **P6 never flags.** It has two sensors and is mostly idle; its library separates NORMAL from ATTACK no better than chance (LOO 50%).
 
 **Why:** n-shot KNN can only recognize attacks that resemble something in its library, and SWaT's attack period is heterogeneous — the early attacks we play are a different signature than the (disjoint) attacks the library was built from. You can't add the early attacks to the library without re-introducing leakage, because they only occur in the region we play.
 
@@ -301,5 +303,5 @@ window   normal (FP)   early-attack recall
 - Anomaly labels in SWaT are plant-wide, not per-stage. Each per-stage classifier is a best-effort inference based on *that stage's own sensors* — we're explicitly *not* looking at labels to decide which stage saw the attack.
 - The Suggested Actions panel is strictly Reason-layer: it surfaces operator guidance, never takes control actions. For any real deployment, actuation would require a separate safety-reviewed control path.
 - Nemotron's wording can still be wrong in ways the validation can't catch (e.g. reading a low differential pressure as "membrane fouling"). The cards cite the numbers they're based on so the operator can check them.
-- NVIDIA's free tier is rate-limited (about 40 requests/minute) and meant for development; the cache keeps the demo far below that. Hosted models are also retired on a schedule — `nvidia-nemotron-nano-9b-v2` was retired on 2026-08-26 — so check the catalog if the default starts returning 410.
+- NVIDIA's free tier is rate-limited (about 40 requests/minute) and meant for development; the cache keeps the demo far below that. Hosted models are also retired on a schedule — `nvidia-nemotron-nano-9b-v2` was retired on 2026-08-26 — and `nemotron-3-ultra-550b-a55b`, this demo's earlier default, returned 404 for our account on 2026-12-29 — so if suggestions fail with a 404 or 410, pick a current model from the catalog and set `NEMOTRON_MODEL`.
 - UMAP with 188 library points per stage is a low-data regime; the layout is suggestive of structure but not precise. If you want sharper UMAP, increase the library by pre-embedding a chunk of inference data and including it in the fit set.

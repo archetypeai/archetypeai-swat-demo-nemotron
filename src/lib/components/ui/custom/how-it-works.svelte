@@ -66,14 +66,14 @@
 				<!-- Lane 1: build the per-stage KNN library -->
 				{@render box(COL[0], 60, 'Labelled windows', 'normal · attack', '128 rows, step 20')}
 				{@render box(COL[1], 60, 'z-score', 'global scaler')}
-				{@render box(COL[2], 60, 'Newton', 'one call per channel', '', 'newton')}
+				{@render box(COL[2], 60, 'Newton', 'one query per stage', '', 'newton')}
 				{@render box(COL[3], 60, 'knn-library.json', '94 normal · 94 attack', 'per stage')}
 				{@render box(COL[4], 60, 'Embedding panel', 'PCA / UMAP of library', '+ live windows')}
 
 				<!-- Lane 2: classify each live window, stage by stage -->
 				{@render box(COL[0], 168, 'Plant sensor data', '40 sensors · 6 stages', '128 rows ≈ 2 min')}
 				{@render box(COL[1], 168, 'z-score', 'same scaler')}
-				{@render box(COL[2], 168, 'Newton', '/api/lens/query', '', 'newton')}
+				{@render box(COL[2], 168, 'Newton', 'Omega 1.5 session', '', 'newton')}
 				{@render box(COL[3], 168, 'KNN k=3', 'per stage P1–P6')}
 				{@render box(COL[4], 168, 'Stage status', 'normal / attack', '+ embedding coords')}
 
@@ -81,7 +81,7 @@
 				{@render box(COL[0], 290, 'Attack set changes', '2 s debounce', '', 'attack')}
 				{@render box(COL[1], 290, 'Live sensor values', 'attacked stages', 'vs normal baselines')}
 				{@render box(COL[2], 264, 'NVIDIA Nemotron', 'NVIDIA hosted API', '', 'nemotron', 48)}
-				{@render box(COL[2], 322, 'Newton', 'Archetype /query', '', 'newton-reason', 48)}
+				{@render box(COL[2], 322, 'Newton', 'C 2.6 · Archetype', '', 'newton-reason', 48)}
 				{@render box(COL[3], 290, 'Topology check', 'targets must match', 'P1 → P6 flow')}
 				{@render box(COL[4], 290, 'Suggested actions', 'toggle picks model')}
 

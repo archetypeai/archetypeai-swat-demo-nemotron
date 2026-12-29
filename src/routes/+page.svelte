@@ -64,7 +64,7 @@
 	let streamCounter = $state(0);
 	let loadingChunk = $state(false);
 
-	// Direct Query is stateless — no sessions, no setup. "ready" means we've loaded
+	// The server holds the Omega session, so the page has no setup. "ready" means we've loaded
 	// the inference CSV chunk and projections; "classifying" appears transiently
 	// during in-flight /api/classify calls.
 	let sessionStatus = $state('idle'); // idle | ready | error
@@ -355,7 +355,7 @@
 				variant="outline"
 				class={cn('font-mono', classifyErrors.length ? 'text-atai-warning' : 'text-atai-good')}
 			>
-				Newton · Direct Query{classifyInFlight ? ' · classifying' : ' · ready'}
+				Newton · Omega 1.5{classifyInFlight ? ' · classifying' : ' · ready'}
 			</Badge>
 			{#if classifyErrors.length}
 				<Badge variant="outline" class="text-atai-warning font-mono">
@@ -389,7 +389,7 @@
 	</div>
 
 	<main id="main-content" class="grid min-h-0 grid-cols-[3fr_1fr] gap-4 overflow-hidden p-4" style="height: calc(100vh - 140px);">
-		<h1 class="sr-only">SWaT per-stage anomaly dashboard (Direct Query)</h1>
+		<h1 class="sr-only">SWaT per-stage anomaly dashboard</h1>
 
 		<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
 			<section aria-label="Plant process flow" class="shrink-0">
